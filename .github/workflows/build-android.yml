@@ -14,12 +14,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract project ZIP if uploaded flat on mobile
+      - name: Extract project ZIP if uploaded on mobile
         run: |
-          if [ -f "mystery-log-github.zip" ] && [ ! -d "src" ]; then
-            unzip -o mystery-log-github.zip
-          elif [ -f "nisha-katha-github.zip" ] && [ ! -d "src" ]; then
-            unzip -o nisha-katha-github.zip
+          if [ ! -f "package.json" ] || [ ! -d "src" ]; then
+            python3 -c 'import glob,re,zipfile; [print("Extracting:",z) or zipfile.ZipFile(z).extractall(".") for z in sorted(glob.glob("*.zip"), key=lambda n: (int(re.search(r"\((\d+)\)\.zip$",n).group(1)) if re.search(r"\((\d+)\)\.zip$",n) else 0, n))]'
           fi
 
       - name: Setup Node.js
