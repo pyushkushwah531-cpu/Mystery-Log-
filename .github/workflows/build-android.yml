@@ -54,7 +54,7 @@ jobs:
       - name: Generate App Icon & Splash Screen
         run: |
           if [ -d "assets" ]; then
-            npx --yes @capacitor/assets generate --android --iconBackgroundColor '#0B0C10' --splashBackgroundColor '#0B0C10'
+            npx --yes @capacitor/assets generate --android --iconBackgroundColor '#030A2C' --splashBackgroundColor '#030A2C'
           fi
 
       - name: Sync Capacitor Android project
