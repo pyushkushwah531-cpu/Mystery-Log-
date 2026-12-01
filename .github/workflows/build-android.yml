@@ -1,4 +1,4 @@
-name: Build Native Android APK
+name: Build Native Android APK & Store Release
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
 
 jobs:
   build-android:
-    name: Build Mystery Log APK
+    name: Build Mystery Log Store APK & AAB
     runs-on: ubuntu-latest
 
     steps:
@@ -16,9 +16,17 @@ jobs:
 
       - name: Extract project ZIP if uploaded on mobile
         run: |
-          if [ ! -f "package.json" ] || [ ! -d "src" ]; then
-            python3 -c 'import glob,re,zipfile; [print("Extracting:",z) or zipfile.ZipFile(z).extractall(".") for z in sorted(glob.glob("*.zip"), key=lambda n: (int(re.search(r"\((\d+)\)\.zip$",n).group(1)) if re.search(r"\((\d+)\)\.zip$",n) else 0, n))]'
-          fi
+          python3 - << 'EOF'
+          import glob, re, zipfile
+          zips = sorted(
+              glob.glob("*.zip"),
+              key=lambda n: (int(re.search(r"\((\d+)\)\.zip$", n).group(1)) if re.search(r"\((\d+)\)\.zip$", n) else 0, n)
+          )
+          for z in zips:
+              print("Extracting:", z)
+              with zipfile.ZipFile(z) as zf:
+                  zf.extractall(".")
+          EOF
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -43,18 +51,118 @@ jobs:
             npx cap add android
           fi
 
+      - name: Generate App Icon & Splash Screen
+        run: |
+          if [ -d "assets" ]; then
+            npx --yes @capacitor/assets generate --android --iconBackgroundColor '#0B0C10' --splashBackgroundColor '#0B0C10'
+          fi
+
       - name: Sync Capacitor Android project
         run: npx cap sync android
 
-      - name: Build Debug APK
+      - name: Configure AndroidManifest permissions & TTS engine visibility
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          p = Path("android/app/src/main/AndroidManifest.xml")
+          txt = p.read_text()
+          perms = [
+              "android.permission.POST_NOTIFICATIONS",
+              "android.permission.VIBRATE",
+              "android.permission.RECEIVE_BOOT_COMPLETED",
+          ]
+          inject = "".join(
+              f'\n    <uses-permission android:name="{perm}" />'
+              for perm in perms
+              if perm not in txt
+          )
+          if inject:
+              txt = txt.replace("<application", inject + "\n    <application", 1)
+
+          tts_query = '    <queries>\n        <intent>\n            <action android:name="android.intent.action.TTS_SERVICE" />\n        </intent>\n    </queries>'
+          if "android.intent.action.TTS_SERVICE" not in txt:
+              txt = txt.replace("<application", tts_query + "\n\n    <application", 1)
+          p.write_text(txt)
+          EOF
+
+      - name: Prepare Release Signing Keystore & Version
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          mkdir -p android/app
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release-keystore.jks
+            echo "generated=false" >> $GITHUB_OUTPUT
+          else
+            export KEYSTORE_PASSWORD="MysteryLogStore2026!"
+            export KEY_ALIAS="mysterylog"
+            export KEY_PASSWORD="MysteryLogStore2026!"
+            keytool -genkeypair -v -keystore android/app/release-keystore.jks \
+              -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KEYSTORE_PASSWORD" -keypass "$KEY_PASSWORD" \
+              -dname "CN=Mystery Log, OU=App, O=Mystery Log, L=Indore, S=MP, C=IN"
+            echo "generated=true" >> $GITHUB_OUTPUT
+          fi
+
+          python3 - << 'EOF'
+          import os, re
+          from pathlib import Path
+
+          gradle = Path("android/app/build.gradle")
+          content = gradle.read_text()
+          run_num = max(1, int(os.environ.get("RUN_NUM") or "1"))
+          store_pw = os.environ["KEYSTORE_PASSWORD"]
+          alias = os.environ["KEY_ALIAS"]
+          key_pw = os.environ["KEY_PASSWORD"]
+
+          content = re.sub(r"versionCode\s+\d+", f"versionCode {run_num}", content)
+          content = re.sub(r'versionName\s+"[^"]+"', f'versionName "1.0.{run_num}"', content)
+
+          signing_block = f'''    signingConfigs {{
+              release {{
+                  storeFile file("release-keystore.jks")
+                  storePassword "{store_pw}"
+                  keyAlias "{alias}"
+                  keyPassword "{key_pw}"
+              }}
+          }}
+          '''
+          if "signingConfigs" not in content:
+              content = content.replace("buildTypes {", signing_block + "\n    buildTypes {", 1)
+          if "signingConfig signingConfigs.release" not in content:
+              content = re.sub(
+                  r"(buildTypes\s*\{\s*release\s*\{)",
+                  r"\1\n            signingConfig signingConfigs.release",
+                  content,
+                  count=1,
+              )
+          gradle.write_text(content)
+          EOF
+
+      - name: Build Signed Release APK (Vivo & PhonePe Indus Appstore) and Signed AAB (Google Play Store)
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleRelease bundleRelease
+          mkdir -p ../store-output
+          cp app/build/outputs/apk/release/app-release.apk ../store-output/MysteryLog-release.apk
+          cp app/build/outputs/bundle/release/app-release.aab ../store-output/MysteryLog-release.aab
 
-      - name: Upload APK artifact
+      - name: Upload Store Release (APK + AAB)
         uses: actions/upload-artifact@v4
         with:
-          name: MysteryLog-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: MysteryLog-store-release
+          path: store-output/
           if-no-files-found: error
+
+      - name: Upload Generated Keystore Backup (Save safely for future updates)
+        if: steps.signing.outputs.generated == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: MysteryLog-keystore-BACKUP
+          path: android/app/release-keystore.jks
