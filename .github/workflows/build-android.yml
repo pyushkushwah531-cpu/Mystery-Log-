@@ -51,16 +51,30 @@ jobs:
             npx cap add android
           fi
 
-      - name: Generate App Icon & Splash Screen
+      - name: Generate App Icon & Optimize Splash Resources (Keep APK Small)
         run: |
           if [ -d "assets" ]; then
             npx --yes @capacitor/assets generate --android --iconBackgroundColor '#030A2C' --splashBackgroundColor '#030A2C'
+            rm -f android/app/src/main/res/drawable*/splash.png
+            rmdir --ignore-fail-on-non-empty android/app/src/main/res/drawable-* 2>/dev/null || true
+            if [ -f "assets/splash.png" ]; then
+              mkdir -p android/app/src/main/res/drawable-nodpi
+              cp assets/splash.png android/app/src/main/res/drawable-nodpi/splash.png
+            fi
           fi
+
+      - name: Install Native Background Audio Service & Plugin
+        run: |
+          mkdir -p android/app/src/main/java/com/mysterylog/app
+          cp .github/android-src/*.java android/app/src/main/java/com/mysterylog/app/
+
+      - name: Remove build-helper ZIP from dist before Android sync
+        run: rm -f dist/*.zip
 
       - name: Sync Capacitor Android project
         run: npx cap sync android
 
-      - name: Configure AndroidManifest permissions & TTS engine visibility
+      - name: Configure AndroidManifest permissions, Background Audio Service & TTS visibility
         run: |
           python3 - << 'EOF'
           from pathlib import Path
@@ -70,6 +84,9 @@ jobs:
               "android.permission.POST_NOTIFICATIONS",
               "android.permission.VIBRATE",
               "android.permission.RECEIVE_BOOT_COMPLETED",
+              "android.permission.FOREGROUND_SERVICE",
+              "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+              "android.permission.WAKE_LOCK",
           ]
           inject = "".join(
               f'\n    <uses-permission android:name="{perm}" />'
@@ -82,6 +99,11 @@ jobs:
           tts_query = '    <queries>\n        <intent>\n            <action android:name="android.intent.action.TTS_SERVICE" />\n        </intent>\n    </queries>'
           if "android.intent.action.TTS_SERVICE" not in txt:
               txt = txt.replace("<application", tts_query + "\n\n    <application", 1)
+
+          service_xml = '\n        <service android:name=".BackgroundReadingService" android:exported="false" android:stopWithTask="false" android:foregroundServiceType="mediaPlayback" />\n'
+          if "BackgroundReadingService" not in txt:
+              txt = txt.replace("</application>", service_xml + "    </application>", 1)
+
           p.write_text(txt)
           EOF
 
@@ -89,39 +111,117 @@ jobs:
         id: signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.ANDROID_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.KEY_PASS || secrets.ANDROID_KEY_PASS }}
           RUN_NUM: ${{ github.run_number }}
         run: |
           mkdir -p android/app
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release-keystore.jks
-            echo "generated=false" >> $GITHUB_OUTPUT
-          else
-            export KEYSTORE_PASSWORD="MysteryLogStore2026!"
-            export KEY_ALIAS="mysterylog"
-            export KEY_PASSWORD="MysteryLogStore2026!"
-            keytool -genkeypair -v -keystore android/app/release-keystore.jks \
-              -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass "$KEYSTORE_PASSWORD" -keypass "$KEY_PASSWORD" \
-              -dname "CN=Mystery Log, OU=App, O=Mystery Log, L=Indore, S=MP, C=IN"
-            echo "generated=true" >> $GITHUB_OUTPUT
-          fi
+          python3 - << 'EOF'
+          import base64, io, os, re, subprocess, zipfile
+          from pathlib import Path
+
+          b64_raw = (os.environ.get("ANDROID_KEYSTORE_BASE64") or "").strip()
+          ks_path = Path("android/app/release-keystore.jks")
+
+          if b64_raw:
+              if "," in b64_raw[:100] and ";base64," in b64_raw[:100]:
+                  b64_raw = b64_raw.split(";base64,", 1)[1]
+              b64_clean = re.sub(r"\s+", "", b64_raw)
+              data = base64.b64decode(b64_clean)
+
+              # Handle accidental double-base64 encoding
+              if data[:2] != b"PK" and data[:4] != b"\xfe\xed\xfe\xed" and data[:1] != b"\x30":
+                  try:
+                      inner = base64.b64decode(re.sub(rb"\s+", b"", data))
+                      if inner[:2] == b"PK" or inner[:4] == b"\xfe\xed\xfe\xed" or inner[:1] == b"\x30":
+                          data = inner
+                  except Exception:
+                      pass
+
+              # If user base64-encoded MysteryLog-keystore-BACKUP.zip instead of release-keystore.jks
+              if data[:2] == b"PK":
+                  with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                      jks_names = [n for n in zf.namelist() if n.endswith((".jks", ".keystore"))]
+                      if not jks_names:
+                          raise RuntimeError("Uploaded keystore ZIP does not contain a .jks file.")
+                      data = zf.read(jks_names[0])
+                      print("Extracted keystore from ZIP secret:", jks_names[0])
+
+              if data[:4] != b"\xfe\xed\xfe\xed" and data[:1] != b"\x30":
+                  raise RuntimeError(
+                      "ANDROID_KEYSTORE_BASE64 is not a valid .jks or .zip file. "
+                      "Please encode release-keystore.jks (2.74 KB) to Base64 and update the ANDROID_KEYSTORE_BASE64 secret."
+                  )
+
+              ks_path.write_bytes(data)
+              with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+                  fh.write("generated=false\n")
+          else:
+              store_pw = (os.environ.get("KEYSTORE_PASSWORD") or "").strip() or "MysteryLogStore2026!"
+              alias = (os.environ.get("KEY_ALIAS") or "").strip() or "mysterylog"
+              key_pw = (os.environ.get("KEY_PASSWORD") or "").strip() or "MysteryLogStore2026!"
+              subprocess.run([
+                  "keytool", "-genkeypair", "-v",
+                  "-keystore", str(ks_path),
+                  "-alias", alias,
+                  "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
+                  "-storepass", store_pw, "-keypass", key_pw,
+                  "-dname", "CN=Mystery Log, OU=App, O=Mystery Log, L=Indore, S=MP, C=IN",
+              ], check=True)
+              with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+                  fh.write("generated=true\n")
+          EOF
 
           python3 - << 'EOF'
-          import os, re
+          import os, re, subprocess
           from pathlib import Path
 
           gradle = Path("android/app/build.gradle")
           content = gradle.read_text()
           run_num = max(1, int(os.environ.get("RUN_NUM") or "1"))
-          store_pw = os.environ["KEYSTORE_PASSWORD"]
-          alias = os.environ["KEY_ALIAS"]
-          key_pw = os.environ["KEY_PASSWORD"]
+          store_pw = (os.environ.get("KEYSTORE_PASSWORD") or "").strip() or "MysteryLogStore2026!"
+          alias = (os.environ.get("KEY_ALIAS") or "").strip() or "mysterylog"
+          key_pw = (os.environ.get("KEY_PASSWORD") or "").strip() or store_pw
+
+          def can_unlock(spw: str, al: str) -> bool:
+              res = subprocess.run(
+                  ["keytool", "-list", "-keystore", "android/app/release-keystore.jks", "-alias", al, "-storepass", spw],
+                  capture_output=True, text=True
+              )
+              return res.returncode == 0
+
+          if not can_unlock(store_pw, alias):
+              if can_unlock("MysteryLogStore2026!", "mysterylog"):
+                  print("Using default Mystery Log backup keystore credentials.")
+                  store_pw = "MysteryLogStore2026!"
+                  alias = "mysterylog"
+                  key_pw = "MysteryLogStore2026!"
+              else:
+                  raise RuntimeError(
+                      "Keystore password or alias is incorrect. Check KEYSTORE_PASSWORD, KEY_ALIAS, and KEY_PASSWORD secrets."
+                  )
 
           content = re.sub(r"versionCode\s+\d+", f"versionCode {run_num}", content)
           content = re.sub(r'versionName\s+"[^"]+"', f'versionName "1.0.{run_num}"', content)
+
+          # Shrink APK size: keep only Hindi + English resources and enable R8 minify + shrinkResources
+          if "resConfigs" not in content and "resourceConfigurations" not in content:
+              content = re.sub(
+                  r"(defaultConfig\s*\{)",
+                  r'\1\n        resConfigs "hi", "en"',
+                  content,
+                  count=1,
+              )
+
+          content = re.sub(r"minifyEnabled\s+false", "minifyEnabled true", content)
+          if "shrinkResources" not in content:
+              content = re.sub(
+                  r"(minifyEnabled\s+true)",
+                  r"\1\n            shrinkResources true",
+                  content,
+                  count=1,
+              )
 
           signing_block = f'''    signingConfigs {{
               release {{
@@ -142,6 +242,12 @@ jobs:
                   count=1,
               )
           gradle.write_text(content)
+
+          proguard = Path("android/app/proguard-rules.pro")
+          pg_rules = proguard.read_text() if proguard.exists() else ""
+          extra_pg = "\n-keepattributes *Annotation*,Signature,InnerClasses\n-keep class com.getcapacitor.** { *; }\n-keep class com.getcapacitor.community.** { *; }\n-keep class com.mysterylog.app.** { *; }\n-keepclassmembers class * { @com.getcapacitor.PluginMethod <methods>; }\n-keepclassmembers class * extends com.getcapacitor.Plugin { *; }\n"
+          if "com.mysterylog.app" not in pg_rules:
+              proguard.write_text(pg_rules + extra_pg)
           EOF
 
       - name: Build Signed Release APK (Vivo & PhonePe Indus Appstore) and Signed AAB (Google Play Store)
@@ -152,6 +258,7 @@ jobs:
           mkdir -p ../store-output
           cp app/build/outputs/apk/release/app-release.apk ../store-output/MysteryLog-release.apk
           cp app/build/outputs/bundle/release/app-release.aab ../store-output/MysteryLog-release.aab
+          ls -lh ../store-output
 
       - name: Upload Store Release (APK + AAB)
         uses: actions/upload-artifact@v4
